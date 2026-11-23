@@ -1,3 +1,69 @@
+//#region ../github/dist/app-keys-CcUmdcJr.js
+/** rsaEncryption's AlgorithmIdentifier, `SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }`, as DER. */
+const RSA_ALGORITHM = [
+	48,
+	13,
+	6,
+	9,
+	42,
+	134,
+	72,
+	134,
+	247,
+	13,
+	1,
+	1,
+	1,
+	5,
+	0
+];
+/** A DER length. */
+function derLength(length) {
+	if (length < 128) return [length];
+	const bytes = [];
+	for (let rest = length; rest > 0; rest >>= 8) bytes.unshift(rest & 255);
+	return [128 | bytes.length, ...bytes];
+}
+function derOf(tag, content) {
+	return [
+		tag,
+		...derLength(content.length),
+		...content
+	];
+}
+function fromBase64$1(text) {
+	return Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+}
+function toBase64(bytes) {
+	let binary = "";
+	for (const byte of bytes) binary += String.fromCharCode(byte);
+	return btoa(binary);
+}
+function pem(label, der) {
+	return `-----BEGIN ${label}-----\n${(toBase64(der).match(/.{1,64}/g) ?? []).join("\n")}\n-----END ${label}-----\n`;
+}
+/**
+* The key as PKCS#8 PEM, as Web Crypto reads it: a PKCS#1 key is wrapped as `PrivateKeyInfo` (version 0, rsaEncryption,
+* and the key itself), and line breaks written as `\n` are made line breaks. Anything else is given back as it came,
+* with its line breaks, for the signing library to refuse in its own words.
+*/
+function pkcs8Key(key) {
+	const text = key.replace(/\\n/g, "\n").replace(/\r\n?/g, "\n").trim();
+	const pkcs1 = /^-----BEGIN RSA PRIVATE KEY-----\n([\s\S]+?)\n-----END RSA PRIVATE KEY-----$/.exec(text);
+	if (!pkcs1) return `${text}\n`;
+	const rsaKey = fromBase64$1((pkcs1[1] ?? "").replace(/\s+/g, ""));
+	const info = [
+		...[
+			2,
+			1,
+			0
+		],
+		...RSA_ALGORITHM,
+		...derOf(4, rsaKey)
+	];
+	return pem("PRIVATE KEY", Uint8Array.from(derOf(48, info)));
+}
+//#endregion
 //#region ../../node_modules/.pnpm/universal-github-app-jwt@2.2.2/node_modules/universal-github-app-jwt/lib/utils.js
 /**
 * @param {string} privateKey
@@ -154,11 +220,13 @@ async function boundedText(response, limit) {
 var GitHubError = class extends Error {
 	status;
 	body;
+	request;
 	name = "GitHubError";
-	constructor(status, message, body = {}) {
+	constructor(status, message, body = {}, request = "") {
 		super(message);
 		this.status = status;
 		this.body = body;
+		this.request = request;
 	}
 };
 async function github(config, path, init = {}) {
@@ -170,6 +238,7 @@ async function github(config, path, init = {}) {
 	if (init.auth && "bearer" in init.auth) headers.authorization = `Bearer ${init.auth.bearer}`;
 	if (init.auth && "basic" in init.auth) headers.authorization = `Basic ${btoa(init.auth.basic.join(":"))}`;
 	if (init.body !== void 0) headers["content-type"] = "application/json";
+	const request = `${init.method ?? "GET"} ${path.split("?")[0]}`;
 	let response;
 	try {
 		response = await config.fetch(`${init.web ? config.web : config.api}${path}`, {
@@ -178,11 +247,11 @@ async function github(config, path, init = {}) {
 			body: init.body === void 0 ? void 0 : JSON.stringify(init.body)
 		});
 	} catch (error) {
-		throw new GitHubError(0, `Couldn't reach GitHub: ${error.message}`);
+		throw new GitHubError(0, `Couldn't reach GitHub: ${error.message}`, {}, request);
 	}
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({}));
-		throw new GitHubError(response.status, `GitHub answered ${response.status}: ${body.message ?? ""}`, body);
+		throw new GitHubError(response.status, `GitHub answered ${response.status}: ${typeof body.message === "string" ? body.message : ""}`, body, request);
 	}
 	return response;
 }
@@ -279,8 +348,9 @@ async function createSealer(key, now = Date.now) {
 			out.set(sealed, IV_BYTES);
 			return base64UrlEncode(out);
 		},
-		async open(kind, sealed) {
-			if (typeof sealed !== "string" || sealed.length > 16384 || !/^[\w-]+$/.test(sealed)) return void 0;
+		async open(kind, sealed, options = {}) {
+			const maxLength = options.maxLength ?? 16384;
+			if (typeof sealed !== "string" || sealed.length > maxLength || !/^[\w-]+$/.test(sealed)) return void 0;
 			try {
 				const bytes = base64UrlDecode(sealed);
 				const plain = await crypto.subtle.decrypt({
@@ -751,10 +821,37 @@ ${body}
 *
 * The site setup page signs in the same way, with `/github/setup/*` creating
 * the repository. Creating it needs the person's own token, so the setup
-* page's session keeps it, sealed, until the repository exists (both, for a
-* site whose content has a repository of its own) or half an hour has passed,
-* whichever is first; then it's revoked.
+* page's session keeps it, sealed. It's revoked once the repository exists
+* (both, for a site whose content has a repository of its own). The worker
+* refuses the session after half an hour, so the token can't be used after
+* that, but it stores nothing, so it can't revoke a token whose setup was left
+* unfinished: that one stays good at GitHub until GitHub's own expiry (eight
+* hours where the app's user tokens expire), only inside a session nobody can
+* open any more.
 */
+/**
+* How long to wait before each new attempt at a token for a repository just created: GitHub can take a few seconds
+* to give an installation a new repository, and until then refuses tokens for it as one it can't reach.
+*/
+const NEW_REPOSITORY_WAITS = [
+	1e3,
+	2e3,
+	3e3,
+	4e3,
+	5e3
+];
+/**
+* What GitHub said, cut short: its message where it gave one as text, or, where GitHub couldn't be reached, the
+* worker's own words for why. Nothing where neither.
+*/
+function said(error) {
+	if (typeof error.body.message === "string") return error.body.message.slice(0, 200);
+	return error.status === 0 ? error.message.slice(0, 200) : "";
+}
+/** Whether GitHub refused a token for a repository because the installation can't reach it, or can't yet. */
+function unreachableRepository(error) {
+	return error instanceof GitHubError && error.status === 422 && /does not exist or is not accessible/i.test(error.body.message ?? "");
+}
 /**
 * What each kind of sign-in's tokens may do. Editors' tokens can't change
 * workflows or the repository's settings. Checks and Commit statuses show
@@ -785,6 +882,7 @@ const PERMISSIONS = {
 		workflows: "write",
 		pages: "write",
 		secrets: "write",
+		actions: "write",
 		metadata: "read"
 	}
 };
@@ -841,6 +939,19 @@ var Problem = class extends Error {
 		this.problem = problem;
 		this.status = status;
 		this.extra = extra;
+	}
+};
+/**
+* A failure after the setup page's repository was made, which the answer names (`created`), so the page can say the
+* repository is there rather than offer a name that's taken now.
+*/
+var AfterCreated = class extends Error {
+	created;
+	failure;
+	constructor(created, failure) {
+		super("after-created");
+		this.created = created;
+		this.failure = failure;
 	}
 };
 const REPO = /^[\w.-]+\/[\w.-]+$/;
@@ -903,6 +1014,7 @@ const PAGE_MESSAGES = {
 	"wrong-address": "This isn't the address the site's settings list, so signing in with GitHub can't come back here.",
 	"local-address": "Signing in with GitHub works only on the published site. Sign in with an access token here instead.",
 	invalid: "Signing in took too long. Go back and try again.",
+	cancelled: "Signing in was cancelled. Go back to the admin panel and try again.",
 	"bad-request": "This sign-in link isn't complete. Go back and try again.",
 	unavailable: "Signing in with GitHub isn't working right now. Go back and sign in with an access token instead."
 };
@@ -981,6 +1093,8 @@ const MAX_DESCRIPTION_BYTES = 1e6;
 * are forgotten, and asking about many costs only the asker's own requests.
 */
 const MAX_REMEMBERED = 1e3;
+/** How long a worker remembers that the app isn't installed on a repository. */
+const MISSED_INSTALLATION_MS = 6e4;
 /** Sets `key` in `map`, forgetting the entry set longest ago where it holds `MAX_REMEMBERED` already. */
 function remember(map, key, value) {
 	map.delete(key);
@@ -993,8 +1107,11 @@ function remember(map, key, value) {
 }
 function createWorker(options = {}) {
 	const now = options.now ?? Date.now;
+	const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+	const log = options.log ?? ((line) => console.error(line));
 	const sealers = /* @__PURE__ */ new Map();
 	const installations = /* @__PURE__ */ new Map();
+	let lookups = 0;
 	const checkedAddresses = /* @__PURE__ */ new Map();
 	async function handle(request, env) {
 		const url = new URL(request.url);
@@ -1052,7 +1169,7 @@ function createWorker(options = {}) {
 		async function jwtFor(app) {
 			return (await githubAppJwt({
 				id: app.id,
-				privateKey: app.privateKey,
+				privateKey: pkcs8Key(app.privateKey),
 				now: Math.floor(now() / 1e3)
 			})).token;
 		}
@@ -1068,20 +1185,35 @@ function createWorker(options = {}) {
 				throw new Problem("unavailable", 503);
 			});
 		}
-		/** The app's installation on a repository, or `undefined` if it isn't installed there. Remembered for five minutes. */
-		async function installationFor(app, repo) {
+		/**
+		* The app's installation on a repository, or `undefined` if it isn't installed there. Remembered for five
+		* minutes, and where it isn't installed, for a minute (`MISSED_INSTALLATION_MS`): anyone can ask about any
+		* repository, and each lookup is a request signed as the app, sharing the hourly limit that every site's tokens
+		* are made within. `fresh` asks GitHub whatever is remembered, as where the app has just been installed.
+		*/
+		async function installationFor(app, repo, fresh = false) {
 			const key = `${app.id}:${repo.toLowerCase()}`;
 			const cached = installations.get(key);
-			if (cached && cached.id !== void 0 && now() - cached.at < 3e5) return cached.id;
+			const lifetime = cached?.id === void 0 ? MISSED_INSTALLATION_MS : 3e5;
+			if (!fresh && cached && now() - cached.at < lifetime) return cached.id;
+			const turn = ++lookups;
+			const keep = (id) => {
+				const latest = installations.get(key);
+				if (!latest || latest.turn < turn) remember(installations, key, {
+					id,
+					at: now(),
+					turn
+				});
+			};
 			try {
 				const { id } = await githubJson(config, `/repos/${repoPath(repo)}/installation`, { auth: { bearer: await jwtFor(app) } });
-				remember(installations, key, {
-					id,
-					at: now()
-				});
+				keep(id);
 				return id;
 			} catch (error) {
-				if (error instanceof GitHubError && error.status === 404) return void 0;
+				if (error instanceof GitHubError && error.status === 404) {
+					keep(void 0);
+					return;
+				}
 				throw error;
 			}
 		}
@@ -1092,15 +1224,14 @@ function createWorker(options = {}) {
 		* the person is told to install the app rather than that signing in isn't
 		* working.
 		*/
-		async function withInstallation(app, repo, make) {
-			const installation = await installationFor(app, repo);
+		async function withInstallation(app, repo, make, fresh = false) {
+			const installation = await installationFor(app, repo, fresh);
 			if (installation === void 0) throw new Problem("not-installed", 409, { installUrl: installUrl(app) });
 			try {
 				return await make(installation);
 			} catch (error) {
 				if (!(error instanceof GitHubError && (error.status === 404 || error.status === 422))) throw error;
-				installations.delete(`${app.id}:${repo.toLowerCase()}`);
-				const current = await installationFor(app, repo);
+				const current = await installationFor(app, repo, true);
 				if (current === void 0) throw new Problem("not-installed", 409, { installUrl: installUrl(app) });
 				if (current === installation) throw error;
 				return make(current);
@@ -1190,7 +1321,7 @@ function createWorker(options = {}) {
 		* broker's, and, given the `path` a sign-in comes back to, that it's the
 		* page there that signs in.
 		*/
-		async function checkSite(purpose, repo, origin, path) {
+		async function checkSite(purpose, repo, origin, path, fresh = false) {
 			if (!origin || !originOf(origin) || isLocalAddress(origin)) throw new Problem("local-address", 403);
 			const app = appFor(purpose);
 			const verdict = (addresses, installation) => {
@@ -1202,7 +1333,7 @@ function createWorker(options = {}) {
 			const key = repo.toLowerCase();
 			const checked = checkedAddresses.get(key);
 			if (checked && now() - checked.at < ADDRESS_CHECK_MS) {
-				const installation = await installationFor(app, repo);
+				const installation = await installationFor(app, repo, fresh);
 				if (installation === void 0) throw new Problem("not-installed", 409, { installUrl: installUrl(app) });
 				return verdict(checked.addresses, installation);
 			}
@@ -1213,7 +1344,7 @@ function createWorker(options = {}) {
 					contents: "read",
 					metadata: "read"
 				})
-			}));
+			}), fresh);
 			let addresses;
 			try {
 				addresses = await siteAddresses(repo, reader.token);
@@ -1306,8 +1437,23 @@ function createWorker(options = {}) {
 			try {
 				return await installationToken(config, jwt, installation, repo, PERMISSIONS[purpose]);
 			} catch (error) {
-				if (!(error instanceof GitHubError && error.status === 422) || !LATER_PERMISSIONS[purpose]) throw error;
+				if (!(error instanceof GitHubError && error.status === 422 && !unreachableRepository(error)) || !LATER_PERMISSIONS[purpose]) throw error;
 				return installationToken(config, jwt, installation, repo, withoutLater(purpose, PERMISSIONS[purpose]));
+			}
+		}
+		/**
+		* A setup token for a repository just created. GitHub can take a few seconds to give the installation a new
+		* repository, and until then refuses tokens for it with 422, so it's asked again after each of the waits; any 422
+		* counts, since GitHub doesn't promise its wording. An installation that hasn't accepted the Secrets permission yet
+		* gets one without, which the setup page explains.
+		*/
+		async function newRepositoryToken(jwt, installation, repo) {
+			for (let attempt = 0;; attempt++) try {
+				return await purposeToken(jwt, installation, repo, "setup");
+			} catch (error) {
+				const wait = NEW_REPOSITORY_WAITS[attempt];
+				if (!(error instanceof GitHubError && error.status === 422) || wait === void 0) throw error;
+				await sleep(wait);
 			}
 		}
 		async function issue(session, code) {
@@ -1512,13 +1658,11 @@ function createWorker(options = {}) {
 					});
 				}
 				const origin = new URL(state.return).origin;
-				if (state.install && state.repo) try {
-					await checkSite(state.purpose, state.repo, origin, new URL(state.return).pathname);
-				} catch (error) {
-					if (error instanceof Problem) return page(error.problem, error.status);
-					throw error;
+				const installing = Boolean(state.install && state.repo);
+				if (!code) {
+					if (installing) return page("cancelled");
+					return backTo(state, { goodfellow_sign_in_error: "cancelled" });
 				}
-				if (!code) return backTo(state, { goodfellow_sign_in_error: "cancelled" });
 				if (state.purpose === "setup") {
 					const grant = {
 						purpose: "setup",
@@ -1531,11 +1675,22 @@ function createWorker(options = {}) {
 					return backTo(state, { goodfellow_sign_in: await (await sealer()).seal("grant", grant, GRANT_LIFETIME) });
 				}
 				let tokens;
+				let checked = !installing;
 				try {
 					tokens = await userTokens(config, app, {
 						code,
 						redirectUri: `${url.origin}/github/callback`
 					}, now());
+					if (installing && state.repo) {
+						try {
+							await checkSite(state.purpose, state.repo, origin, new URL(state.return).pathname, true);
+						} catch (error) {
+							if (!(error instanceof Problem)) throw error;
+							await revokeUserToken(config, app, tokens.access).catch(() => {});
+							return page(error.problem, error.status);
+						}
+						checked = true;
+					}
 					const user = await signedInUser(tokens.access);
 					if (state.repo) await checkAccess(state.purpose, state.repo, tokens.access);
 					const grant = {
@@ -1551,9 +1706,8 @@ function createWorker(options = {}) {
 					return backTo(state, { goodfellow_sign_in: await (await sealer()).seal("grant", grant, GRANT_LIFETIME) });
 				} catch (error) {
 					if (tokens) await revokeUserToken(config, app, tokens.access).catch(() => {});
-					if (error instanceof Problem) return backTo(state, { goodfellow_sign_in_error: error.problem });
-					if (error instanceof GitHubError && error.status === 401) return backTo(state, { goodfellow_sign_in_error: "invalid" });
-					return backTo(state, { goodfellow_sign_in_error: "unavailable" });
+					const problem = error instanceof Problem ? error.problem : error instanceof GitHubError && error.status === 401 ? "invalid" : "unavailable";
+					return checked ? backTo(state, { goodfellow_sign_in_error: problem }) : page(problem);
 				}
 			}
 			if (request.method !== "POST") return json({ problem: "bad-request" }, 404);
@@ -1586,18 +1740,27 @@ function createWorker(options = {}) {
 			}
 			if (path === "/github/token") return json(await issue(await openSession(body), body.code));
 			if (path.startsWith("/github/setup/")) return await setupRoute(path, body).catch((error) => {
-				if (error instanceof GitHubError && error.status === 401) throw new Problem("invalid", 401);
+				const invalid = (failure) => failure instanceof GitHubError && failure.status === 401;
+				if (invalid(error)) throw new Problem("invalid", 401);
+				if (error instanceof AfterCreated && invalid(error.failure)) throw new AfterCreated(error.created, new Problem("invalid", 401));
 				throw error;
 			});
 			return json({ problem: "bad-request" }, 404);
-		} catch (error) {
+		} catch (caught) {
+			const created = caught instanceof AfterCreated ? { created: caught.created } : {};
+			const error = caught instanceof AfterCreated ? caught.failure : caught;
 			if (error instanceof Problem) return json({
 				problem: error.problem,
-				...error.extra
+				...error.extra,
+				...created
 			}, error.status);
-			return json({ problem: "unavailable" }, 502);
+			log(error instanceof GitHubError ? `${url.pathname} stopped: ${error.request || "a request to GitHub"} answered ${error.status || "nothing"}${said(error) ? `: ${said(error)}` : ""}` : `${url.pathname} stopped: ${error instanceof Error ? `${error.name}: ${error.message.slice(0, 200)}` : "an error"}`);
+			return json({
+				problem: "unavailable",
+				...created
+			}, 502);
 		}
-		/** The setup page's requests, made with the person's own token, which its session keeps for half an hour. */
+		/** The setup page's requests, made with the person's own token, which its session holds for half an hour. */
 		async function setupRoute(path, body) {
 			checkSetupOrigin(requestOrigin);
 			const session = await openSession(body, "setup");
@@ -1636,7 +1799,7 @@ function createWorker(options = {}) {
 					available: false
 				});
 			} catch (error) {
-				if (error instanceof GitHubError && (error.status === 404 || error.status === 403)) return json({
+				if (error instanceof GitHubError && error.status === 404) return json({
 					session: renewed,
 					available: true
 				});
@@ -1665,25 +1828,30 @@ function createWorker(options = {}) {
 					if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) throw new Problem("not-allowed", 403);
 					throw error;
 				}
-				if (installation.repository_selection === "selected") await github(config, `/user/installations/${installation.id}/repositories/${repo.id}`, {
-					method: "PUT",
-					auth
-				});
-				const issued = await purposeToken(await jwtFor(app), installation.id, repo.full_name, "setup");
-				const editApp = apps.edit;
-				const editInstalled = editApp ? await installationFor(editApp, repo.full_name) !== void 0 : true;
-				if (body.more !== true) await revokeUserToken(config, app, tokens.access).catch(() => {});
-				return json({
-					session: renewed,
-					repo: {
-						full_name: repo.full_name,
-						html_url: repo.html_url,
-						default_branch: repo.default_branch
-					},
-					token: issued.token,
-					expiresAt: issued.expiresAt,
-					...!editInstalled && editApp && { editInstallUrl: installUrl(editApp) }
-				});
+				try {
+					if (installation.repository_selection === "selected") await github(config, `/user/installations/${installation.id}/repositories/${repo.id}`, {
+						method: "PUT",
+						auth
+					});
+					const issued = await newRepositoryToken(await jwtFor(app), installation.id, repo.full_name);
+					const editApp = apps.edit;
+					const editInstalled = editApp ? await installationFor(editApp, repo.full_name, true) !== void 0 : true;
+					return json({
+						session: renewed,
+						repo: {
+							full_name: repo.full_name,
+							html_url: repo.html_url,
+							default_branch: repo.default_branch
+						},
+						token: issued.token,
+						expiresAt: issued.expiresAt,
+						...!editInstalled && editApp && { editInstallUrl: installUrl(editApp) }
+					});
+				} catch (error) {
+					throw new AfterCreated(repo.full_name, error);
+				} finally {
+					if (body.more !== true) await revokeUserToken(config, app, tokens.access).catch(() => {});
+				}
 			}
 			return json({ problem: "bad-request" }, 404);
 		}
