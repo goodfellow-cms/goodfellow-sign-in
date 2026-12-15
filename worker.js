@@ -1,3 +1,144 @@
+//#region ../core/dist/trim.js
+/**
+* `value` without any of `chars` at its start and end, such as trailing
+* slashes: `trimChars("/repo//", "/")` → `repo`. Patterns such as `/\/+$/`
+* take time that grows with the square of a string's length on long runs
+* that don't reach the end, so trimming walks the string instead.
+*/
+function trimChars(value, chars, { start = true, end = true } = {}) {
+	let from = 0;
+	let to = value.length;
+	while (start && from < to && chars.includes(value.charAt(from))) from++;
+	while (end && to > from && chars.includes(value.charAt(to - 1))) to--;
+	return value.slice(from, to);
+}
+//#endregion
+//#region ../core/dist/hosts.js
+/**
+* Addresses that aren't another site's: this computer, and the private
+* networks around it. Builds read other sites' calendars and feeds, which
+* editors name, and those reads run on CI's and developers' computers, so
+* they must never reach what only those computers can. Names are read as
+* `new URL()` spells them, so `0x7f.1` and `2130706433` are already
+* `127.0.0.1`; names that only DNS says are private can't be told from here.
+*/
+function ipv4(host) {
+	const parts = host.split(".");
+	if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part))) return void 0;
+	const bytes = parts.map(Number);
+	return bytes.every((byte) => byte <= 255) ? bytes : void 0;
+}
+/** An IPv6 address's IPv4 one, where it's IPv4-mapped (`[::ffff:7f00:1]`, `[::ffff:127.0.0.1]`). */
+function mappedIpv4(host) {
+	const dotted = /^\[::ffff:(\d+\.\d+\.\d+\.\d+)\]$/.exec(host);
+	if (dotted?.[1]) return ipv4(dotted[1]);
+	const hex = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(host);
+	if (!hex?.[1] || !hex[2]) return void 0;
+	const high = Number.parseInt(hex[1], 16);
+	const low = Number.parseInt(hex[2], 16);
+	return [
+		high >> 8,
+		high & 255,
+		low >> 8,
+		low & 255
+	];
+}
+function hostName(host) {
+	return trimChars(host.toLowerCase(), ".", { start: false });
+}
+/** Whether a host name is this computer: `localhost` and its subdomains, `127.0.0.0/8`, `0.0.0.0`, `[::1]`, `[::]`. */
+function isLoopbackHost(input) {
+	const host = hostName(input);
+	if (host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || host === "[::]") return true;
+	const v4 = ipv4(host) ?? mappedIpv4(host);
+	return v4 !== void 0 && (v4[0] === 127 || v4.every((byte) => byte === 0));
+}
+/**
+* An IPv6 address in brackets, as `new URL()` and `asHost()` write it, as its
+* eight 16-bit groups, with a zone (`%eth0`) left out and a dotted IPv4 end
+* read as two groups; `undefined` for anything else.
+*/
+function ipv6Groups(host) {
+	const inside = /^\[([0-9a-f:.]+)(?:%[^\]]*)?\]$/.exec(host)?.[1];
+	if (!inside) return void 0;
+	let text = inside;
+	const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+	let tail = [];
+	if (dotted?.[1]) {
+		const v4 = ipv4(dotted[1]);
+		if (!v4 || !text.endsWith(`:${dotted[1]}`)) return void 0;
+		tail = [(v4[0] ?? 0) << 8 | (v4[1] ?? 0), (v4[2] ?? 0) << 8 | (v4[3] ?? 0)];
+		text = text.slice(0, -dotted[1].length - 1) || ":";
+		if (text.endsWith(":") && !text.endsWith("::")) text = `${text}:`;
+	}
+	const halves = text.split("::");
+	if (halves.length > 2) return void 0;
+	const read = (part) => part ? part.split(":") : [];
+	const head = read(halves[0]);
+	const rest = read(halves[1]);
+	if (![...head, ...rest].every((group) => /^[0-9a-f]{1,4}$/.test(group))) return void 0;
+	const missing = 8 - head.length - rest.length - tail.length;
+	if (halves.length === 1 ? missing !== 0 : missing < 1) return void 0;
+	return [...[
+		...head,
+		...Array(Math.max(0, missing)).fill("0"),
+		...rest
+	].map((group) => Number.parseInt(group, 16)), ...tail];
+}
+/** The IPv4 address the last two of an IPv6 address's groups spell. */
+const lastIpv4 = (groups) => {
+	const [high = 0, low = 0] = groups.slice(6);
+	return [
+		high >> 8,
+		high & 255,
+		low >> 8,
+		low & 255
+	];
+};
+/** Whether an IPv4 address is this computer, a private network's, or not one on the internet. */
+function isPrivateIpv4([a = 0, b = 0]) {
+	return a === 0 || a === 10 || a === 127 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 169 && b === 254 || a === 100 && b >= 64 && b <= 127 || a === 198 && (b === 18 || b === 19) || a >= 224;
+}
+/**
+* Whether a host name is this computer or a private network's address:
+* loopback, `0.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, link-local
+* (`169.254/16`, where clouds keep their metadata), shared (`100.64/10`),
+* benchmarking (`198.18/15`), multicast and reserved (`224/3`) IPv4
+* addresses, and every IPv6 address outside global unicast (`2000::/3`),
+* reading the IPv4 address in one that carries one: IPv4-mapped and
+* compatible (`::ffff:a.b.c.d`, `::a.b.c.d`), NAT64 (`64:ff9b::/96`), and
+* 6to4 (`2002::/16`). NAT64's local-use `64:ff9b:1::/48` is private too.
+*/
+function isPrivateHost(input) {
+	if (isLoopbackHost(input)) return true;
+	const host = hostName(input);
+	const v4 = ipv4(host) ?? mappedIpv4(host);
+	if (v4) return isPrivateIpv4(v4);
+	const groups = ipv6Groups(host);
+	if (!groups) return false;
+	const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0] = groups;
+	if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 65535 || g5 === 0)) return isPrivateIpv4(lastIpv4(groups));
+	if (g0 === 100 && g1 === 65435) return g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 ? isPrivateIpv4(lastIpv4(groups)) : true;
+	if (g0 === 8194) return isPrivateIpv4([
+		g1 >> 8,
+		g1 & 255,
+		g2 >> 8,
+		g2 & 255
+	]);
+	return g0 >> 13 !== 1;
+}
+//#endregion
+//#region ../core/dist/content/store.js
+/**
+* Whether a value is a repository's `owner/name`, as GitHub and Bitbucket name them, with no part a host's address
+* would read as leaving its folder (`.`, `..`), so it's safe in an address with each part encoded.
+*/
+function isRepositoryName(value) {
+	if (typeof value !== "string") return false;
+	const parts = value.split("/");
+	return parts.length === 2 && parts.every((part) => /^[\w.-]+$/.test(part) && part !== "." && part !== "..");
+}
+//#endregion
 //#region ../github/dist/app-keys-CcUmdcJr.js
 /** rsaEncryption's AlgorithmIdentifier, `SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }`, as DER. */
 const RSA_ALGORITHM = [
@@ -216,6 +357,7 @@ async function boundedText(response, limit) {
 }
 //#endregion
 //#region src/github.ts
+/** The GitHub calls the worker makes: as an app, as the signed-in person, and with OAuth's client secret. */
 /** GitHub answered with an error. `status` is GitHub's, or 0 if it couldn't be reached. */
 var GitHubError = class extends Error {
 	status;
@@ -258,7 +400,9 @@ async function github(config, path, init = {}) {
 async function githubJson(config, path, init) {
 	return await (await github(config, path, init)).json();
 }
+/** A repository's `owner/name` for GitHub's addresses, never one, such as `../user`, that would reach another. */
 function repoPath(repo) {
+	if (!isRepositoryName(repo)) throw new Error("That isn't a repository's name.");
 	return repo.split("/").map(encodeURIComponent).join("/");
 }
 /** Exchanges OAuth's code for the person's own token. GitHub answers 200 even when it refuses. */
@@ -954,17 +1098,29 @@ var AfterCreated = class extends Error {
 		this.failure = failure;
 	}
 };
-const REPO = /^[\w.-]+\/[\w.-]+$/;
 const CHALLENGE = /^[\w-]{43}$/;
-/** Addresses on the computer itself: tokens are never given to them, since `goodfellow dev` and `next dev` don't need one. */
+/**
+* Addresses on the computer itself: tokens are never given to them, since `goodfellow dev` and `next dev` don't need
+* one. Read by core's `isLoopbackHost()`, as everything else that keeps out this computer's addresses does, so a
+* trailing dot (`localhost.`) or another spelling of `127.0.0.1` reads the same.
+*/
 function isLocalAddress(origin) {
-	let host;
 	try {
-		host = new URL(origin).hostname.toLowerCase();
+		return isLoopbackHost(new URL(origin).hostname);
 	} catch {
 		return true;
 	}
-	return host === "localhost" || host.endsWith(".localhost") || host === "0.0.0.0" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host);
+}
+/**
+* Addresses on a private network, or not on the internet at all, as well as the computer's own (core's
+* `isPrivateHost()`), which the worker never asks for a site's description, since what's there isn't the public site.
+*/
+function isPrivateAddress(origin) {
+	try {
+		return isPrivateHost(new URL(origin).hostname);
+	} catch {
+		return true;
+	}
 }
 /** The paths the admin panel is served at under `base`, as hosts serve its page. */
 function adminPaths(base) {
@@ -1257,7 +1413,7 @@ function createWorker(options = {}) {
 				if (error instanceof GitHubError && error.status !== 404) throw error;
 			}
 			const site = url && originOf(url);
-			if (!url || !site) return [];
+			if (!url || !site || isPrivateAddress(site)) return [];
 			const { admin, broker, copies = [] } = await describedAddresses(url);
 			const base = pathOf(url);
 			const addresses = broker ? [{
@@ -1284,18 +1440,32 @@ function createWorker(options = {}) {
 		* description (`goodfellow-site.json`, which builds write from the site's
 		* config) at the Site address, where editors sign in when the site has
 		* them. Tokens already go to the Site address, so what it serves names no
-		* address editors couldn't.
+		* address editors couldn't. A site without one (none there, or sent
+		* elsewhere) has none of them; a description that can't be read just now
+		* is `unavailable`, since a token broker it names keeps tokens from the
+		* site's own pages, which reading nothing would give them to.
 		*/
 		async function describedAddresses(siteUrl) {
+			let text;
 			try {
 				const response = await config.fetch(new URL("goodfellow-site.json", siteUrl.replace(/\/?$/, "/")).href, {
-					redirect: "error",
+					redirect: "manual",
 					signal: AbortSignal.timeout(DESCRIPTION_TIMEOUT_MS)
 				});
-				if (!response.ok) return {};
-				const text = await boundedText(response, MAX_DESCRIPTION_BYTES);
-				if (text === void 0) return {};
-				const description = JSON.parse(text);
+				if ([404, 410].includes(response.status) || response.status >= 300 && response.status < 400) {
+					await response.body?.cancel().catch(() => {});
+					return {};
+				}
+				text = response.ok ? await boundedText(response, MAX_DESCRIPTION_BYTES) : void 0;
+			} catch {
+				text = void 0;
+			}
+			if (text === void 0) throw new Problem("unavailable", 503);
+			if (text.trimStart().startsWith("<")) return {};
+			try {
+				const parsed = JSON.parse(text);
+				if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("Not a description.");
+				const description = parsed;
 				const address = (url) => {
 					const origin = typeof url === "string" ? originOf(url) : void 0;
 					return typeof url === "string" && origin && !isLocalAddress(origin) ? {
@@ -1305,6 +1475,7 @@ function createWorker(options = {}) {
 				};
 				const admin = address(description.admin?.url);
 				const broker = address(description.broker?.url);
+				if (description.broker?.url !== void 0 && !broker) throw new Problem("unavailable", 503);
 				const copies = (Array.isArray(description.copies) ? description.copies : []).map(address).filter((found) => found !== void 0);
 				return {
 					...admin && { admin },
@@ -1312,7 +1483,7 @@ function createWorker(options = {}) {
 					...copies.length > 0 && { copies }
 				};
 			} catch {
-				return {};
+				throw new Problem("unavailable", 503);
 			}
 		}
 		/**
@@ -1417,6 +1588,7 @@ function createWorker(options = {}) {
 				if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) throw new Problem("no-access", 403);
 				throw error;
 			}
+			if (found.user?.id !== session.user.id) throw new Problem("no-access", 403);
 			const permission = found.permission ?? "none";
 			allowed(session.purpose, {
 				push: found.user?.permissions?.push ?? [
@@ -1482,7 +1654,8 @@ function createWorker(options = {}) {
 		/** Whether the person may use the code repository as the token would, asked with that token. */
 		async function mayUseCode(session, code, token) {
 			const auth = { bearer: token };
-			const permission = (await githubJson(config, `/repos/${repoPath(code)}/collaborators/${encodeURIComponent(session.user.login)}/permission`, { auth })).permission ?? "none";
+			const found = await githubJson(config, `/repos/${repoPath(code)}/collaborators/${encodeURIComponent(session.user.login)}/permission`, { auth });
+			const permission = found.user?.id === session.user.id ? found.permission ?? "none" : "none";
 			if (session.purpose === "owner") return [
 				"admin",
 				"maintain",
@@ -1505,7 +1678,7 @@ function createWorker(options = {}) {
 		*/
 		async function issueCode(session, code) {
 			const repo = session.repo;
-			if (typeof code !== "string" || !REPO.test(code) || !repo || code.toLowerCase() === repo.toLowerCase()) return;
+			if (typeof code !== "string" || !isRepositoryName(code) || !repo || code.toLowerCase() === repo.toLowerCase()) return;
 			if (session.purpose === "setup") return void 0;
 			const app = appFor(session.purpose);
 			const installation = await installationFor(app, code);
@@ -1579,7 +1752,7 @@ function createWorker(options = {}) {
 			if (path === "/github/check" && request.method === "GET") {
 				const purpose = url.searchParams.get("purpose") === "owner" ? "owner" : "edit";
 				const repo = url.searchParams.get("repo") ?? "";
-				if (!REPO.test(repo)) throw new Problem("bad-request", 400);
+				if (!isRepositoryName(repo)) throw new Problem("bad-request", 400);
 				await checkSite(purpose, repo, requestOrigin);
 				return json({ ok: true });
 			}
@@ -1592,7 +1765,7 @@ function createWorker(options = {}) {
 				const backPath = origin ? new URL(back).pathname : "";
 				const challenge = params.get("challenge") ?? "";
 				const repo = params.get("repo") ?? void 0;
-				if (!origin || !CHALLENGE.test(challenge) || purpose !== "setup" && !REPO.test(repo ?? "")) return page("bad-request");
+				if (!origin || !CHALLENGE.test(challenge) || purpose !== "setup" && !isRepositoryName(repo ?? "")) return page("bad-request");
 				const install = params.get("install") === "1";
 				try {
 					if (purpose === "setup") checkSetupOrigin(origin);
@@ -1791,7 +1964,7 @@ function createWorker(options = {}) {
 			}
 			const owner = typeof body.owner === "string" ? body.owner : "";
 			const name = typeof body.name === "string" ? body.name : "";
-			if (!REPO.test(`${owner}/${name}`)) throw new Problem("name-invalid", 400);
+			if (!isRepositoryName(`${owner}/${name}`)) throw new Problem("name-invalid", 400);
 			if (path === "/github/setup/available") try {
 				await github(config, `/repos/${repoPath(`${owner}/${name}`)}`, { auth });
 				return json({

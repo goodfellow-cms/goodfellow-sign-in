@@ -5,7 +5,7 @@
 // deprecated one, never goes back to an older one, and takes it only where npm's provenance, whose
 // Sigstore signature it checks, says Goodfellow's own release workflow built it.
 import { execFileSync } from "node:child_process";
-import { verify, X509Certificate } from "node:crypto";
+import { createHash, verify, X509Certificate } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,25 @@ const DAY = 24 * 60 * 60 * 1000;
 export const RELEASE_REPOSITORY = "https://github.com/goodfellow-cms/goodfellow-cms";
 export const RELEASE_WORKFLOW = ".github/workflows/release.yml";
 const SLSA_PROVENANCE = "https://slsa.dev/provenance/v1";
+const IN_TOTO_PAYLOAD = "application/vnd.in-toto+json";
+const IN_TOTO_STATEMENT = "https://in-toto.io/Statement/v1";
+const REGISTRY = "https://registry.npmjs.org/";
+
+/** npm's address for a release's attestations, where it's on npm's own registry, or `undefined`. */
+export function attestationsAddress(value) {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.href.startsWith(REGISTRY) && !url.username && !url.password ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A file's integrity as npm writes it (`sha512-…`), worked out here from its bytes. */
+export function fileIntegrity(path) {
+  return `sha512-${createHash("sha512").update(readFileSync(path)).digest("base64")}`;
+}
 /**
  * Sigstore's certificate authority (Fulcio), which signs the certificates of GitHub's workflows: its intermediate and
  * root, from Sigstore's trusted root (`trusted_root.json`), valid until 2031.
@@ -121,6 +140,8 @@ export function bundleProblem(bundle, chain = FULCIO_CHAIN) {
       return "its provenance's certificate isn't Sigstore's";
     }
     const envelope = bundle.dsseEnvelope;
+    // Only an in-toto statement, whose type is signed with it, is read for what it says.
+    if (envelope?.payloadType !== IN_TOTO_PAYLOAD) return "its provenance isn't a statement";
     const payload = Buffer.from(envelope.payload, "base64");
     // DSSE's pre-authentication encoding, which is what's signed.
     const signed = Buffer.concat([
@@ -151,6 +172,10 @@ export function provenanceProblem(answer, integrity, chain = FULCIO_CHAIN) {
       statement = JSON.parse(Buffer.from(attestation.bundle?.dsseEnvelope?.payload ?? "", "base64").toString("utf8"));
     } catch {
       return "its provenance can't be read";
+    }
+    // What kind of statement it is, as signed, not as the unsigned wrapper around it says.
+    if (statement?._type !== IN_TOTO_STATEMENT || statement?.predicateType !== SLSA_PROVENANCE) {
+      return "its provenance isn't a SLSA provenance statement";
     }
     const workflow = statement?.predicate?.buildDefinition?.externalParameters?.workflow;
     const repository = String(workflow?.repository ?? "")
@@ -197,8 +222,20 @@ function main() {
   const [packed] = JSON.parse(
     npm(["pack", `create-goodfellow@${release}`, "--pack-destination", work, "--json", "--ignore-scripts"]),
   );
-  // npm checks the packed file's registry signature and provenance (installed alone, as packed, so another
-  // package's signatures never stop an update), and what the provenance says is checked here.
+  // The packed file's provenance is checked first, against the file's own bytes, before anything is unpacked.
+  const integrity = fileIntegrity(join(work, packed.filename));
+  if (integrity !== packed.integrity) throw new Error(`create-goodfellow ${release} isn't the file npm described.`);
+  const url = attestationsAddress(
+    JSON.parse(npm(["view", `create-goodfellow@${release}`, "dist.attestations.url", "--json"])),
+  );
+  if (!url) throw new Error(`create-goodfellow ${release} isn't taken, since npm names no attestations for it.`);
+  const problem = provenanceProblem(
+    JSON.parse(execFileSync("curl", ["-fsSL", "--proto", "=https", "--", url], { encoding: "utf8" })),
+    integrity,
+  );
+  if (problem) throw new Error(`create-goodfellow ${release} isn't taken, since ${problem}.`);
+  // npm checks the packed file's registry signature too (installed alone, as packed, so another package's
+  // signatures never stop an update).
   const verify = join(work, "verify");
   const installed = join(verify, "node_modules", "create-goodfellow");
   mkdirSync(installed, { recursive: true });
@@ -210,7 +247,7 @@ function main() {
   const entry = {
     version: release,
     resolved: `https://registry.npmjs.org/create-goodfellow/-/${packed.filename}`,
-    integrity: packed.integrity,
+    integrity,
   };
   writeFileSync(
     join(verify, "package-lock.json"),
@@ -225,12 +262,6 @@ function main() {
     )}\n`,
   );
   npm(["audit", "signatures"], verify);
-  const url = JSON.parse(npm(["view", `create-goodfellow@${release}`, "dist.attestations.url", "--json"]));
-  const problem = provenanceProblem(
-    JSON.parse(execFileSync("curl", ["-fsSL", url], { encoding: "utf8" })),
-    packed.integrity,
-  );
-  if (problem) throw new Error(`create-goodfellow ${release} isn't taken, since ${problem}.`);
 
   execFileSync("tar", ["-xzf", join(work, packed.filename), "-C", work]);
   const from = join(work, "package", "templates", "sign-in");
